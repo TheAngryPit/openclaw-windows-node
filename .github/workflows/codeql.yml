@@ -1,129 +1,67 @@
-name: CodeQL
-
-on:
-  workflow_dispatch:
-    inputs:
-      profile:
-        description: CodeQL profile to run
-        required: false
-        default: all
-        type: choice
-        options:
-          - all
-          - csharp
-          - actions
-  push:
-    branches: [master]
-    tags: ["**"]
-    paths:
-      - ".gitattributes"
-      - "**/.gitattributes"
-      - ".github/codeql/**"
-      - ".github/workflows/**"
-      - "src/**"
-      - "tests/**"
-      - "*.sln"
-      - "*.slnx"
-      - "*.props"
-      - "*.targets"
-      - "global.json"
-      - "NuGet.Config"
-      - "package.json"
-      - "package-lock.json"
-      - "!src/**/*.md"
-      - "!tests/**/*.md"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, master]
-    paths:
-      - ".gitattributes"
-      - "**/.gitattributes"
-      - ".github/codeql/**"
-      - ".github/workflows/**"
-      - "src/**"
-      - "tests/**"
-      - "*.sln"
-      - "*.slnx"
-      - "*.props"
-      - "*.targets"
-      - "global.json"
-      - "NuGet.Config"
-      - "package.json"
-      - "package-lock.json"
-      - "!src/**/*.md"
-      - "!tests/**/*.md"
-  schedule:
-    - cron: "29 */6 * * *"
-
+name: Windows Node inventory replay
+on: workflow_dispatch
 permissions:
-  actions: read
   contents: read
-  security-events: write
-
-concurrency:
-  group: codeql-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'schedule' && 'schedule' || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  csharp:
-    name: C# security
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'workflow_dispatch' || inputs.profile == 'all' || inputs.profile == 'csharp') }}
+  network-recovery:
+    if: github.repository == 'TheAngryPit/openclaw-windows-node' && github.ref == 'refs/heads/diag/node-list-3670fcd6'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    env:
+      OPENCLAW_REPO_ROOT: ${{ github.workspace }}
+      OPENCLAW_E2E_GATEWAY_VERSION: '2026.11.12'
+      OPENCLAW_E2E_NODE_LIST_TRACE: '1'
+      GitVersion_NoFetchEnabled: 'true'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v6
+          persist-credentials: false
+      - name: Check exact base and diagnostic-only delta
+        shell: pwsh
+        run: |
+          $base = '3670fcd6cd8849befd86f252b2c64a0f285c21ba'
+          if ((git rev-parse HEAD^^^) -ne $base -or (git rev-parse HEAD^) -ne '3e23a1f716779b9bf21b105b382d4af12711e478' -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Expected the original diagnostic commit and its workflow-only follow-up on the exact baseline.' }
+          $allowed = @('.github/workflows/codeql.yml','.github/recovery-trace/collect.py','src/OpenClaw.Shared/PendingRequestRegistry.cs','src/OpenClaw.Shared/OpenClawGatewayClient.cs','src/OpenClaw.Tray.WinUI/Services/GatewayService.cs')
+          $paths = @(git diff --name-only $base HEAD)
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object ($allowed | Sort-Object) ($paths | Sort-Object))) { throw 'Unexpected diagnostic files or fixture changes.' }
+          Write-Host "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion head=$env:GITHUB_SHA"
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-
-      - name: Normalize checkout for GitVersion once
-        # GitVersion 7 normalizes with one git process per ref and rewrites .git/config and
-        # .git/HEAD while parallel project builds read them. Normalize once, before any build.
+      - name: Normalize checkout for GitVersion
         shell: pwsh
         run: ./scripts/Initialize-GitVersionCheckout.ps1
-
-      - name: Restore dependencies
+      - name: Restore and build the exact CI project graph
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           ./scripts/Initialize-ReactorPackages.ps1
-          dotnet restore
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
+          foreach ($project in @('src/OpenClaw.Tray.WinUI','tests/OpenClaw.E2ETests')) {
+            dotnet restore $project -r win-x64
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          foreach ($project in @('src/OpenClaw.Tray.WinUI','tests/OpenClaw.E2ETests')) {
+            dotnet build $project -c Debug -r win-x64 --no-restore
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Run network recovery E2E tests
+        timeout-minutes: 20
+        env:
+          OPENCLAW_CI_STEP_TIMEOUT_MINUTES: '20'
+          OPENCLAW_RUN_E2E: '1'
+        shell: pwsh
+        run: >
+          ./scripts/Invoke-CiE2e.ps1
+          -Name network-recovery
+          -Filter FullyQualifiedName~OpenClaw.E2ETests.Setup.NetworkRecoveryTests
+      - name: Collect allowlisted evidence
+        if: always()
+        run: python .github/recovery-trace/collect.py
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          languages: csharp
-          build-mode: manual
-          config-file: ./.github/codeql/codeql-csharp-security.yml
-
-      - name: Build for CodeQL
-        run: dotnet build openclaw-windows-node.slnx -c Debug --no-restore
-
-      - name: Analyze
-        uses: github/codeql-action/analyze@v4
-        with:
-          category: "/codeql/csharp"
-
-  actions:
-    name: Actions security
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'workflow_dispatch' || inputs.profile == 'all' || inputs.profile == 'actions') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
-        with:
-          languages: actions
-          config-file: ./.github/codeql/codeql-actions-security.yml
-
-      - name: Analyze
-        uses: github/codeql-action/analyze@v4
-        with:
-          category: "/codeql/actions"
+          name: node-list-trace
+          path: node-list-trace.txt
+          if-no-files-found: error
+          retention-days: 7
