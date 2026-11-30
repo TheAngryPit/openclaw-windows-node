@@ -2160,11 +2160,22 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
         }
     }
 
+    private static long s_nodeInventoryTraceSequence;
+    internal static readonly bool TraceNodeInventory =
+        Environment.GetEnvironmentVariable("OPENCLAW_E2E_NODE_LIST_TRACE") == "1";
+
+    // NodesUpdated is invoked synchronously; the Tray captures this metadata before dispatch.
+    [ThreadStatic] internal static string? NodeInventoryResponseTrace;
+
     /// <summary>Request connected node inventory from gateway.</summary>
     public async Task RequestNodesAsync()
     {
-        if (_operatorReadScopeUnavailable) return;
-        if (_nodeListUnsupported) return;
+        if (_operatorReadScopeUnavailable || _nodeListUnsupported)
+        {
+            if (TraceNodeInventory)
+                _logger.Info($"[node.list.trace] transportGen={ConnectionGeneration} send=suppressed readScopeUnavailable={_operatorReadScopeUnavailable} unsupported={_nodeListUnsupported}");
+            return;
+        }
         await SendTrackedRequestAsync("node.list");
     }
 
@@ -2883,17 +2894,33 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
     /// </summary>
     private async Task<bool> SendTrackedRequestAsync(string method, object? parameters = null, long? expectedGeneration = null)
     {
+        var traceNodes = TraceNodeInventory && method == "node.list";
+        var sequence = traceNodes ? Interlocked.Increment(ref s_nodeInventoryTraceSequence) : 0;
         if (!TryGetReadyConnectionGeneration(out var connectionGeneration))
         {
+            if (traceNodes)
+                _logger.Info($"[node.list.trace] transportGen={ConnectionGeneration} seq={sequence} send=suppressed reason=not-ready");
             _logger.Debug($"[GatewayClient] {method} suppressed before handshake");
             return false;
         }
 
         if (expectedGeneration.HasValue && expectedGeneration.Value != connectionGeneration)
+        {
+            if (traceNodes)
+                _logger.Info($"[node.list.trace] transportGen={connectionGeneration} seq={sequence} send=suppressed reason=generation");
             return false;
+        }
 
         var requestId = Guid.NewGuid().ToString();
-        var pending = _pendingRequests.RegisterTracked(requestId, method);
+        PendingRequestRegistry.RegistrationHandle pending;
+        try { pending = _pendingRequests.RegisterTracked(requestId, method, sequence); }
+        catch when (traceNodes)
+        {
+            _logger.Info($"[node.list.trace] transportGen={connectionGeneration} seq={sequence} send=suppressed reason=registration");
+            throw;
+        }
+        if (traceNodes)
+            _logger.Info($"[node.list.trace] transportGen={connectionGeneration} seq={sequence} send=attempt");
         try
         {
             var sent = await SendRawAsync(
@@ -2901,6 +2928,8 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
                     connectionGeneration,
                     CancellationToken)
                 .ConfigureAwait(false);
+            if (traceNodes)
+                _logger.Info($"[node.list.trace] transportGen={connectionGeneration} seq={sequence} send={(sent ? "confirmed-local" : "not-confirmed")}");
             if (!sent)
             {
                 _pendingRequests.TryRemove(pending);
@@ -2912,6 +2941,8 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
         catch
         {
             _pendingRequests.TryRemove(pending);
+            if (traceNodes)
+                _logger.Info($"[node.list.trace] transportGen={connectionGeneration} seq={sequence} send=exception");
             throw;
         }
     }
@@ -3011,6 +3042,10 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
 
         _pendingRequests.TryTake(requestId, out var pending);
         var requestMethod = pending?.Method;
+        // Use the entry consumed by TryTake, never response arrival order or a wire ID.
+        var inventoryTrace = pending is TrackedRequestResolution { TraceSequence: > 0 } tracked
+            ? $"transportGen={sourceConnectionGeneration} seq={tracked.TraceSequence}"
+            : null;
         // A cancelled detached search must not fall through to legacy payload-based roster updates.
         if (pending is null && requestId?.StartsWith(SearchRequestIdPrefix, StringComparison.Ordinal) == true)
             return;
@@ -3099,12 +3134,16 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
         if (root.TryGetProperty("ok", out var okProp) &&
             okProp.ValueKind == JsonValueKind.False)
         {
+            if (inventoryTrace != null)
+                _logger.Info($"[node.list.trace] {inventoryTrace} response=rejected");
             HandleRequestError(requestMethod, root, sourceConnectionGeneration);
             return;
         }
 
         if (!root.TryGetProperty("payload", out var payload))
         {
+            if (inventoryTrace != null)
+                _logger.Info($"[node.list.trace] {inventoryTrace} response=no-payload");
             if (string.Equals(requestMethod, "connect", StringComparison.Ordinal))
                 HandleProtocolMismatch("connect success response has no payload", null, sourceConnectionGeneration);
             return;
@@ -3128,7 +3167,18 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
             return;
         }
 
-        if (!string.IsNullOrEmpty(requestMethod) && HandleKnownResponse(requestMethod!, payload))
+        if (inventoryTrace != null)
+        {
+            var previous = NodeInventoryResponseTrace;
+            NodeInventoryResponseTrace = inventoryTrace;
+            try
+            {
+                _logger.Info($"[node.list.trace] {inventoryTrace} response=received shape={payload.ValueKind}");
+                if (HandleKnownResponse(requestMethod!, payload)) return;
+            }
+            finally { NodeInventoryResponseTrace = previous; }
+        }
+        else if (!string.IsNullOrEmpty(requestMethod) && HandleKnownResponse(requestMethod!, payload))
         {
             return;
         }
@@ -3324,7 +3374,19 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
                 return true;
             case "node.list":
                 if (TryGetNodesPayload(payload, out var nodesPayload))
+                {
+                    if (NodeInventoryResponseTrace is { } received)
+                    {
+                        var wire = nodesPayload;
+                        if (wire.ValueKind == JsonValueKind.Object &&
+                            (wire.TryGetProperty("nodes", out var array) || wire.TryGetProperty("items", out array)))
+                            wire = array;
+                        _logger.Info($"[node.list.trace] {received} wireShape={wire.ValueKind} wireRows={(wire.ValueKind == JsonValueKind.Array ? wire.GetArrayLength() : -1)}");
+                    }
                     ParseNodeList(nodesPayload);
+                }
+                else if (NodeInventoryResponseTrace is { } trace)
+                    _logger.Info($"[node.list.trace] {trace} parse=invalid-shape");
                 return true;
             case "sessions.preview":
                 ParseSessionsPreview(payload);
@@ -6135,10 +6197,18 @@ public partial class OpenClawGatewayClient : WebSocketClientBase, IOperatorGatew
         try
         {
             if (ParseNodeListPayload(nodesPayload) is { } ordered)
+            {
+                if (TraceNodeInventory)
+                    _logger.Info($"[node.list.trace] {NodeInventoryResponseTrace ?? "source=payload-fallback"} parse=ok rows={ordered.Length} online={ordered.Count(n => n.IsOnline)} subscribed={NodesUpdated != null}");
                 NodesUpdated?.Invoke(this, ordered);
+            }
+            else if (TraceNodeInventory)
+                _logger.Info($"[node.list.trace] {NodeInventoryResponseTrace ?? "source=payload-fallback"} parse=no-array");
         }
         catch (Exception ex)
         {
+            if (TraceNodeInventory)
+                _logger.Info($"[node.list.trace] {NodeInventoryResponseTrace ?? "source=payload-fallback"} parse-or-notify=exception");
             _logger.Warn($"Failed to parse node.list: {ex.Message}");
         }
     }

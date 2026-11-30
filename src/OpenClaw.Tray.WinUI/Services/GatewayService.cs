@@ -94,20 +94,18 @@ internal sealed class GatewayService
     /// Dispatch a model update to the UI thread. Guards against stale events
     /// from a previous client by capturing and re-checking the client generation.
     /// </summary>
-    private void EnqueueModelUpdate(Action update)
+    private void EnqueueModelUpdate(Action update, string? nodeTrace = null)
     {
         var gen = _clientGeneration;
-        if (_dispatcher.HasThreadAccess)
+        void Apply()
         {
             if (gen == _clientGeneration) update();
+            else if (nodeTrace != null)
+                Logger.Info($"[node.list.trace] {nodeTrace} tray=discard reason=generation queuedGen={gen} clientGen={_clientGeneration}");
         }
-        else
-        {
-            _dispatcher.TryEnqueue(() =>
-            {
-                if (gen == _clientGeneration) update();
-            });
-        }
+        if (_dispatcher.HasThreadAccess) Apply();
+        else if (!_dispatcher.TryEnqueue(Apply) && nodeTrace != null)
+            Logger.Info($"[node.list.trace] {nodeTrace} tray=discard reason=dispatcher-rejected queuedGen={gen}");
     }
 
     // ── Subscribe / Unsubscribe ─────────────────────────────────────────
@@ -207,6 +205,8 @@ internal sealed class GatewayService
             {
                 _agentIdentityRevision++;
                 _state.ClearCachedData();
+                if (OpenClawGatewayClient.TraceNodeInventory)
+                    Logger.Info($"[node.list.trace] tray=cleared reason={status} clientGen={_clientGeneration} readyEpoch={statusEpoch}");
                 // Pair lists were just cleared — notify the approval coordinator so it
                 // reconciles to empty (resolving any open approvals / closing the dialog)
                 // instead of leaving stale state until the operator client is swapped out.
@@ -400,7 +400,17 @@ internal sealed class GatewayService
 
     private void OnNodesUpdated(object? sender, GatewayNodeInfo[] nodes)
     {
-        if (sender != _currentClient) return;
+        var trace = OpenClawGatewayClient.TraceNodeInventory
+            ? OpenClawGatewayClient.NodeInventoryResponseTrace ?? "source=payload-fallback"
+            : null;
+        if (sender != _currentClient)
+        {
+            if (trace != null)
+                Logger.Info($"[node.list.trace] {trace} tray=discard reason=sender clientGen={_clientGeneration}");
+            return;
+        }
+        if (trace != null)
+            Logger.Info($"[node.list.trace] {trace} tray=received clientGen={_clientGeneration}");
 
         EnqueueModelUpdate(() =>
         {
@@ -409,6 +419,8 @@ internal sealed class GatewayService
             var online = nodes.Count(n => n.IsOnline);
 
             _state.Nodes = nodes;
+            if (trace != null)
+                Logger.Info($"[node.list.trace] {trace} tray=published clientGen={_clientGeneration} rows={nodes.Length} online={online}");
 
             if (nodes.Length != previousCount || online != previousOnline)
             {
@@ -417,7 +429,7 @@ internal sealed class GatewayService
                     title: $"Nodes {online}/{nodes.Length} online",
                     dashboardPath: "nodes");
             }
-        });
+        }, trace);
     }
 
     private void OnSessionPreviewUpdated(object? sender, SessionsPreviewPayloadInfo payload)

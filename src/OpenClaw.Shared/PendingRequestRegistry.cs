@@ -26,8 +26,11 @@ internal abstract class PendingRequestResolution
     internal PendingRequestCategory Category { get; }
 }
 
-internal sealed class TrackedRequestResolution(string method)
-    : PendingRequestResolution(method, PendingRequestCategory.Tracked);
+internal sealed class TrackedRequestResolution(string method, long traceSequence)
+    : PendingRequestResolution(method, PendingRequestCategory.Tracked)
+{
+    internal long TraceSequence { get; } = traceSequence;
+}
 
 internal sealed class ChatSendRequestResolution(
     string method,
@@ -88,8 +91,8 @@ internal sealed class PendingRequestRegistry
         FaultDrainedEntries(staleEntries);
     }
 
-    internal RegistrationHandle RegisterTracked(string requestId, string method) =>
-        Register(new TrackedEntry(requestId, method));
+    internal RegistrationHandle RegisterTracked(string requestId, string method, long traceSequence = 0) =>
+        Register(new TrackedEntry(requestId, method, traceSequence));
 
     internal PendingRequestRegistration<ChatSendResult> RegisterChatSend(
         string requestId,
@@ -244,11 +247,11 @@ internal sealed class PendingRequestRegistry
             GatewayConnectionLostException? wizardDisconnect);
     }
 
-    private sealed class TrackedEntry(string requestId, string method)
+    private sealed class TrackedEntry(string requestId, string method, long traceSequence)
         : Entry(requestId, method, PendingRequestCategory.Tracked)
     {
         internal override PendingRequestResolution CreateResolution() =>
-            new TrackedRequestResolution(Method);
+            new TrackedRequestResolution(Method, traceSequence);
 
         internal override void FaultFromDrain(
             GatewayConnectionLostException? wizardDisconnect)
